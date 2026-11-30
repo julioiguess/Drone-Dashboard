@@ -830,11 +830,13 @@ public class DashboardController {
                 String res = tello.connectSdk();
                 String bat = tello.getBattery();
                 System.out.println("SDK: " + res + " | Battery: " + bat + "%");
+                Platform.runLater(() ->
+                        statusLabel.setText("SDK: " + res + " | Battery: " + bat + "%"));
             }));
 
-        Button takeoffBtn = button("Takeoff", () -> runTelloAsync("Takeoff", tello::takeoff));
-        Button landBtn = button("Land", () -> runTelloAsync("Land", tello::land));
-        Button emergencyBtn = button("EMERGENCY", () -> runTelloAsync("Emergency", tello::emergency));
+        Button takeoffBtn = new Button("Takeoff");
+        Button landBtn = new Button("Land");
+        Button emergencyBtn = new Button("EMERGENCY");
         emergencyBtn.setStyle("-fx-background-color: #b91c1c; -fx-text-fill: white; -fx-font-weight: bold;");
 
         HBox coreActions = new HBox(8, edit, connectBtn, takeoffBtn, landBtn, emergencyBtn);
@@ -889,13 +891,11 @@ public class DashboardController {
                 gc.fillText(i + "ft", originX - 32, yPos + yLabelOffset);
             }
 
-                        // Shared Composite farm overlay.
-            // Grid appearance and physical command handling are unchanged.
+            // Shared Composite farm overlay
             model.Dashboard.getInstance().drawSharedGridOverlay(
                     gc, originX, originY, gridSize, gridSize);
 
-            // Pre-drawn queued path preview
-
+            // Pre-drawn queued path preview (amber dashed)
             if (plannedPath.size() > 1) {
                 gc.setStroke(Color.web("#f59e0b", 0.75));
                 gc.setLineWidth(2.0);
@@ -952,9 +952,9 @@ public class DashboardController {
         dashAnimator.setCycleCount(Timeline.INDEFINITE);
         dashAnimator.play();
 
-        record QueuedCommand(String label, Runnable udpAction) {}
+        record QueuedCommand(String label, java.util.function.Supplier<String> udpAction) {}
 
-        List<QueuedCommand> commandQueue = new ArrayList<>();
+        List<QueuedCommand> commandQueue = java.util.Collections.synchronizedList(new ArrayList<>());
         final java.util.concurrent.atomic.AtomicBoolean isFlyingQueue =
                 new java.util.concurrent.atomic.AtomicBoolean(false);
         final java.util.concurrent.atomic.AtomicBoolean abortQueue =
@@ -975,14 +975,17 @@ public class DashboardController {
         );
 
         Runnable updateQueueDisplay = () -> Platform.runLater(() -> {
-            if (commandQueue.isEmpty()) {
-                queueArea.setText(isFlyingQueue.get()
-                        ? "Queue: Flight complete"
-                        : "Queue: Idle (Build path, then click Takeoff)");
-            } else {
-                List<String> labels = commandQueue.stream()
+            List<String> labels;
+            synchronized (commandQueue) {
+                labels = commandQueue.stream()
                         .map(QueuedCommand::label)
                         .toList();
+            }
+            if (labels.isEmpty()) {
+                queueArea.setText(isFlyingQueue.get()
+                        ? "Queue: Finishing current step..."
+                        : "Queue: Ready (Build path, then click Takeoff)");
+            } else {
                 String prefix = isFlyingQueue.get()
                         ? "EXECUTING QUEUE ("
                         : "PLANNED QUEUE (";
@@ -1000,32 +1003,58 @@ public class DashboardController {
                     originX + (planCoords[0] * cellSize),
                     originY + (planCoords[1] * cellSize)));
 
-            for (QueuedCommand cmd : commandQueue) {
-                String label = cmd.label();
-                int heading = ((planCoords[2] % 360) + 360) % 360;
-                int dx = (heading == 90) ? 1 : (heading == 270) ? -1 : 0;
-                int dy = (heading == 180) ? 1 : (heading == 0) ? -1 : 0;
+            synchronized (commandQueue) {
+                for (QueuedCommand cmd : commandQueue) {
+                    String label = cmd.label();
+                    int heading = ((planCoords[2] % 360) + 360) % 360;
+                    int dx = (heading == 90) ? 1 : (heading == 270) ? -1 : 0;
+                    int dy = (heading == 180) ? 1 : (heading == 0) ? -1 : 0;
 
-                if (label.contains("Fwd") || label.contains("Back")) {
-                    int dir = label.contains("Fwd") ? 1 : -1;
-                    int nextX = Math.max(0, Math.min(4, planCoords[0] + (dx * dir)));
-                    int nextY = Math.max(0, Math.min(4, planCoords[1] + (dy * dir)));
-                    planCoords[0] = nextX;
-                    planCoords[1] = nextY;
-                    plannedPath.add(new javafx.geometry.Point2D(
-                            originX + (planCoords[0] * cellSize),
-                            originY + (planCoords[1] * cellSize)));
-                } else if (label.contains("Left")) {
-                    planCoords[2] = (planCoords[2] - 90 + 360) % 360;
-                } else if (label.contains("Right")) {
-                    planCoords[2] = (planCoords[2] + 90) % 360;
+                    if (label.contains("Fwd") || label.contains("Back")) {
+                        int dir = label.contains("Fwd") ? 1 : -1;
+                        int nextX = Math.max(0, Math.min(4, planCoords[0] + (dx * dir)));
+                        int nextY = Math.max(0, Math.min(4, planCoords[1] + (dy * dir)));
+                        planCoords[0] = nextX;
+                        planCoords[1] = nextY;
+                        plannedPath.add(new javafx.geometry.Point2D(
+                                originX + (planCoords[0] * cellSize),
+                                originY + (planCoords[1] * cellSize)));
+                    } else if (label.contains("Left")) {
+                        planCoords[2] = (planCoords[2] - 90 + 360) % 360;
+                    } else if (label.contains("Right")) {
+                        planCoords[2] = (planCoords[2] + 90) % 360;
+                    }
                 }
             }
             redrawGrid.run();
         };
 
+        java.util.function.Predicate<String> isTelloError = reply -> {
+            if (reply == null) return true;
+            String lower = reply.trim().toLowerCase();
+            return lower.isEmpty()
+                    || lower.contains("error")
+                    || lower.contains("motor stop")
+                    || lower.contains("timeout");
+        };
+
+        landBtn.setOnAction(e -> {
+            abortQueue.set(true);
+            isFlyingQueue.set(false);
+            updateQueueDisplay.run();
+            runTelloAsync("Land", tello::land);
+        });
+
+        emergencyBtn.setOnAction(e -> {
+            abortQueue.set(true);
+            isFlyingQueue.set(false);
+            updateQueueDisplay.run();
+            runTelloAsync("Emergency", tello::emergency);
+        });
+
         Button clearGridBtn = button("Reset Grid & Position", () -> {
             abortQueue.set(true);
+            isFlyingQueue.set(false);
             commandQueue.clear();
             gridCoords[0] = 2;
             gridCoords[1] = 2;
@@ -1042,6 +1071,7 @@ public class DashboardController {
 
         Button clearQueueBtn = button("Clear Queue", () -> {
             abortQueue.set(true);
+            isFlyingQueue.set(false);
             commandQueue.clear();
             rebuildPlannedPath.run();
             updateQueueDisplay.run();
@@ -1088,141 +1118,138 @@ public class DashboardController {
             flightAnimator.play();
         };
 
-        java.util.function.BiConsumer<String, Runnable> enqueueCommand = (label, udpAction) -> {
+        java.util.function.BiConsumer<String, java.util.function.Supplier<String>> enqueueCommand =
+                (label, udpAction) -> {
             commandQueue.add(new QueuedCommand(label, udpAction));
             rebuildPlannedPath.run();
             updateQueueDisplay.run();
             statusLabel.setText("Queued: " + label + " (Click Takeoff to fly queue)");
         };
 
-        java.util.function.BiConsumer<QueuedCommand, Runnable> runSingleQueuedStep = (cmd, onStepComplete) -> {
-            String label = cmd.label();
-            Runnable udpAction = cmd.udpAction();
-
-            Thread worker = new Thread(() -> {
-                if (abortQueue.get()) {
-                    Platform.runLater(onStepComplete);
-                    return;
-                }
-
-                Platform.runLater(() -> statusLabel.setText("Tello: Running " + label + "..."));
-                java.util.concurrent.CountDownLatch animLatch = new java.util.concurrent.CountDownLatch(1);
-
-                Platform.runLater(() -> {
-                    int heading = ((gridCoords[2] % 360) + 360) % 360;
-                    int dx = (heading == 90) ? 1 : (heading == 270) ? -1 : 0;
-                    int dy = (heading == 180) ? 1 : (heading == 0) ? -1 : 0;
-
-                    if (label.contains("Fwd") || label.contains("Back")) {
-                        int dir = label.contains("Fwd") ? 1 : -1;
-                        int nextX = Math.max(0, Math.min(4, gridCoords[0] + (dx * dir)));
-                        int nextY = Math.max(0, Math.min(4, gridCoords[1] + (dy * dir)));
-
-                        gridCoords[0] = nextX;
-                        gridCoords[1] = nextY;
-                        double targetX = originX + (gridCoords[0] * cellSize);
-                        double targetY = originY + (gridCoords[1] * cellSize);
-                        double stepX = (targetX - dronePos[0]) / 20.0;
-                        double stepY = (targetY - dronePos[1]) / 20.0;
-
-                        animateMovement.accept(() -> {
-                            dronePos[0] += stepX;
-                            dronePos[1] += stepY;
-                            flightTrail.add(new javafx.geometry.Point2D(dronePos[0], dronePos[1]));
-                        }, () -> {
-                            dronePos[0] = targetX;
-                            dronePos[1] = targetY;
-                            flightTrail.add(new javafx.geometry.Point2D(targetX, targetY));
-                            redrawGrid.run();
-                            animLatch.countDown();
-                        });
-                    } else if (label.contains("Left") || label.contains("Right")) {
-                        int delta = label.contains("Right") ? 90 : -90;
-                        int targetAngle = (gridCoords[2] + delta + 360) % 360;
-                        gridCoords[2] = targetAngle;
-                        double angleStep = delta / 20.0;
-
-                        isTurning[0] = true;
-                        turnBlinker.playFromStart();
-                        turnDurationTimer.playFromStart();
-
-                        animateMovement.accept(() -> {
-                            dronePos[2] = (dronePos[2] + angleStep + 360) % 360;
-                        }, () -> {
-                            dronePos[2] = targetAngle;
-                            redrawGrid.run();
-                            animLatch.countDown();
-                        });
-                    } else {
-                        animLatch.countDown();
-                    }
-                });
-
-                try {
-                    udpAction.run();
-                } catch (Exception ex) {
-                    ex.printStackTrace();
-                }
-
-                try {
-                    animLatch.await();
-                } catch (InterruptedException ignored) {}
-
-                Platform.runLater(onStepComplete);
-            });
-            worker.setDaemon(true);
-            worker.start();
-        };
-
-        final Runnable[] runNextInQueue = new Runnable[1];
-        runNextInQueue[0] = () -> {
-            if (abortQueue.get() || commandQueue.isEmpty()) {
-                isFlyingQueue.set(false);
-                updateQueueDisplay.run();
-                if (!abortQueue.get()) {
-                    statusLabel.setText("Tello: Takeoff & queued flight complete.");
-                }
+        takeoffBtn.setOnAction(event -> {
+            if (!isFlyingQueue.compareAndSet(false, true)) {
+                statusLabel.setText("Tello: Flight already in progress.");
                 return;
             }
 
-            QueuedCommand nextCmd = commandQueue.remove(0);
-            updateQueueDisplay.run();
-
-            runSingleQueuedStep.accept(nextCmd, () -> {
-                if (!commandQueue.isEmpty() && !abortQueue.get()) {
-                    runNextInQueue[0].run();
-                } else {
-                    isFlyingQueue.set(false);
-                    updateQueueDisplay.run();
-                    statusLabel.setText("Tello: Queued flight complete.");
-                }
-            });
-        };
-
-        takeoffBtn.setOnAction(event -> {
             abortQueue.set(false);
-            isFlyingQueue.set(true);
             updateQueueDisplay.run();
             statusLabel.setText("Tello: Taking off before starting queue...");
 
-            Thread takeoffThread = new Thread(() -> {
+            Thread flightWorker = new Thread(() -> {
                 try {
-                    tello.takeoff();
+                    String takeoffReply = tello.takeoff();
+                    if (isTelloError.test(takeoffReply)) {
+                        Platform.runLater(() -> {
+                            isFlyingQueue.set(false);
+                            updateQueueDisplay.run();
+                            statusLabel.setText("Tello Takeoff Failed: " + takeoffReply);
+                        });
+                        return;
+                    }
+
+                    // Give the Tello downward sensors time to stabilize after takeoff
+                    Thread.sleep(1500);
+
+                    while (!abortQueue.get()) {
+                        QueuedCommand nextCmd;
+                        synchronized (commandQueue) {
+                            if (commandQueue.isEmpty()) break;
+                            nextCmd = commandQueue.remove(0);
+                        }
+                        updateQueueDisplay.run();
+
+                        String label = nextCmd.label();
+                        Platform.runLater(() -> statusLabel.setText("Tello: Running " + label + "..."));
+
+                        // 1. Send UDP command and wait for Tello reply BEFORE moving to next step
+                        String reply = nextCmd.udpAction().get();
+
+                        if (isTelloError.test(reply)) {
+                            Platform.runLater(() -> {
+                                rebuildPlannedPath.run();
+                                statusLabel.setText("Tello stopped on '" + label + "': " + reply);
+                            });
+                            break;
+                        }
+
+                        // 2. Animate matching step on the 4x4 grid
+                        java.util.concurrent.CountDownLatch animLatch =
+                                new java.util.concurrent.CountDownLatch(1);
+
+                        Platform.runLater(() -> {
+                            int heading = ((gridCoords[2] % 360) + 360) % 360;
+                            int dx = (heading == 90) ? 1 : (heading == 270) ? -1 : 0;
+                            int dy = (heading == 180) ? 1 : (heading == 0) ? -1 : 0;
+
+                            if (label.contains("Fwd") || label.contains("Back")) {
+                                int dir = label.contains("Fwd") ? 1 : -1;
+                                int nextX = Math.max(0, Math.min(4, gridCoords[0] + (dx * dir)));
+                                int nextY = Math.max(0, Math.min(4, gridCoords[1] + (dy * dir)));
+
+                                gridCoords[0] = nextX;
+                                gridCoords[1] = nextY;
+                                double targetX = originX + (gridCoords[0] * cellSize);
+                                double targetY = originY + (gridCoords[1] * cellSize);
+                                double stepX = (targetX - dronePos[0]) / 20.0;
+                                double stepY = (targetY - dronePos[1]) / 20.0;
+
+                                animateMovement.accept(() -> {
+                                    dronePos[0] += stepX;
+                                    dronePos[1] += stepY;
+                                    flightTrail.add(new javafx.geometry.Point2D(dronePos[0], dronePos[1]));
+                                }, () -> {
+                                    dronePos[0] = targetX;
+                                    dronePos[1] = targetY;
+                                    flightTrail.add(new javafx.geometry.Point2D(targetX, targetY));
+                                    rebuildPlannedPath.run();
+                                    animLatch.countDown();
+                                });
+                            } else if (label.contains("Left") || label.contains("Right")) {
+                                int delta = label.contains("Right") ? 90 : -90;
+                                int targetAngle = (gridCoords[2] + delta + 360) % 360;
+                                gridCoords[2] = targetAngle;
+                                double angleStep = delta / 20.0;
+
+                                isTurning[0] = true;
+                                turnBlinker.playFromStart();
+                                turnDurationTimer.playFromStart();
+
+                                animateMovement.accept(() -> {
+                                    dronePos[2] = (dronePos[2] + angleStep + 360) % 360;
+                                }, () -> {
+                                    dronePos[2] = targetAngle;
+                                    rebuildPlannedPath.run();
+                                    animLatch.countDown();
+                                });
+                            } else {
+                                rebuildPlannedPath.run();
+                                animLatch.countDown();
+                            }
+                        });
+
+                        animLatch.await();
+
+                        // Brief settling pause between SDK commands so Tello doesn't reject rapid moves
+                        Thread.sleep(500);
+                    }
+
+                    Platform.runLater(() -> {
+                        if (!abortQueue.get()) {
+                            statusLabel.setText("Tello: Takeoff & queued flight complete.");
+                        }
+                    });
                 } catch (Exception ex) {
                     ex.printStackTrace();
+                    Platform.runLater(() ->
+                            statusLabel.setText("Tello Flight Error: " + ex.getMessage()));
+                } finally {
+                    isFlyingQueue.set(false);
+                    updateQueueDisplay.run();
                 }
-                Platform.runLater(() -> {
-                    if (!abortQueue.get() && !commandQueue.isEmpty()) {
-                        runNextInQueue[0].run();
-                    } else {
-                        isFlyingQueue.set(false);
-                        updateQueueDisplay.run();
-                        statusLabel.setText("Tello: Takeoff finished.");
-                    }
-                });
             });
-            takeoffThread.setDaemon(true);
-            takeoffThread.start();
+            flightWorker.setDaemon(true);
+            flightWorker.start();
         });
 
         Button fwdBtn = new Button("▲\nFwd");
@@ -1274,18 +1301,9 @@ public class DashboardController {
         Button editSharedFarm = button(
                 "Edit Shared Farm Layout", this::showFarmMap);
 
-        Label sharedFarmNote = text(
-                "Farm objects match the shared Farm Map. "
-                + "Overlay is schematic, not a surveyed feet-to-farm mapping. "
-                + "The red arrow is the existing command visualization, "
-                + "not verified live positioning.");
-
-        sharedFarmNote.setStyle(
-                "-fx-font-size: 11px; -fx-text-fill: #94a3b8;");
-
         VBox droneLayout = new VBox(
                 12, coreActions, editSharedFarm,
-                sharedFarmNote, interactivePanels, table);
+                interactivePanels, table);
 
         droneLayout.setPadding(new Insets(10));
 
