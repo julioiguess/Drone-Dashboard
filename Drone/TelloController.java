@@ -15,7 +15,7 @@ public class TelloController {
     public TelloController() {
         try {
             socket = new DatagramSocket();
-            socket.setSoTimeout(7000);
+            socket.setSoTimeout(10000);
             address = InetAddress.getByName(TELLO_IP);
         } catch (Exception e) {
             System.err.println("Could not initialize Tello UDP socket: " + e.getMessage());
